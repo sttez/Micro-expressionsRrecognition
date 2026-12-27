@@ -60,7 +60,16 @@ python -m interfaces.desktop.gui_main
 python -m interfaces.webapp.gradio_app --open
 ```
 
-启动器的训练按钮使用默认 data/cache_v3 和时间戳输出目录。预处理按钮读取 config.ini，独立副本若复用原路径可用上面的命令行或先改本地配置。启动器模型选择会保存 selected_path，桌面端也能在当前会话浏览本地权重。未指定权重时递归查找 models/weights 和 experiments 下最近修改的 best_model.pth。请只使用可信来源的权重。旧 V2 裸权重由配置解释类别，必须核实标签顺序与原预处理方式。
+### 启动器两步训练
+
+将整个 CASME2-RAW 文件夹放进当前项目的 data 目录，保留原有结构。启动 python main.py，在主窗口完成两步操作。
+
+1. 点击「1. 数据预处理」。程序优先读取 data/CASME2-RAW/CASME2-coding-20140508.xlsx，找不到时再检查配置中的旧路径。使用 sub01/EP01_01/ 等目录里的数字编号图片，忽略同名 AVI、Cropped 和 ObjectiveClasses 表。右侧显示进度和跳过条数。
+2. 出现「预处理完成」后点击「2. 训练模型」。启动器自动使用 data/cache_v3/run_时间戳/ 下最近一次成功的清单进行 V3 LOSO 训练，结果写入 experiments/v3_时间戳/。重启后仍可继续使用该清单。没有新版清单时兼容原 data/cache_v3/manifest.jsonl。
+
+不足 3 名有效受试者时，启动器不会发布新清单。失败或中断后，已有的成功清单仍可用。每次重跑占用额外磁盘空间。只想重新训练时直接点训练按钮即可。
+
+启动器模型选择会保存 selected_path，桌面端也能在当前会话浏览本地权重。未指定权重时递归查找 models/weights 和 experiments 下最近修改的 best_model.pth。请只使用可信来源的权重。旧 V2 裸权重由配置解释类别，必须核实标签顺序与原预处理方式。
 
 Web 默认仅监听本机 127.0.0.1，端口取 config.ini。单事件上传要求已裁剪到起止帧，fixed/apex 需指定相对峰值帧（从 0 开始）。长视频输出滑窗统计、无音轨标注视频、逐帧 CSV。摄像头使用会话窗口。桌面端在后台线程运行并展示概率、关键点、光流、空间与时间权重。
 

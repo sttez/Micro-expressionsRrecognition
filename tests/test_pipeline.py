@@ -59,7 +59,7 @@ class PipelineTests(unittest.TestCase):
                 rows.append(dict(Subject=i, Filename='clip', OnsetFrame=1, ApexFrame=2,
                                  OffsetFrame=10, **{'Estimated Emotion':label}))
             cfg = dict(version='aligned-v1', sampling='uniform', sequence_length=3, image_size=16)
-            build(rows, root, root/'cache', FakeDetector(), cfg)
+            build(rows, root, root/'cache', FakeDetector(), cfg, launcher=True)
             manifest = root/'cache'/'manifest.jsonl'
             records = load_manifest(manifest)
             self.assertEqual(len(records), 3)

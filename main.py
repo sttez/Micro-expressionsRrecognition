@@ -7,6 +7,8 @@ from tkinter import ttk, messagebox, scrolledtext
 import platform
 import queue
 import time
+from pathlib import Path
+from datetime import datetime
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, current_dir)
@@ -21,7 +23,9 @@ class MicroExpressionApp:
         self.center_window()
         self.message_queue = queue.Queue()
         self.current_process = None
+        self.cache_root = Path(current_dir) / 'data' / 'cache_v3'
         self.setup_ui()
+        self.refresh_training()
         self.check_queue()
         self.check_environment()
 
@@ -54,9 +58,9 @@ class MicroExpressionApp:
         btn_frame = ttk.Frame(left_frame)
         btn_frame.grid(row=0, column=0, sticky=(tk.W, tk.E))
 
-        self.prepare_btn = ttk.Button(btn_frame, text="1. 数据准备", command=self.run_data_preparation, width=25)
+        self.prepare_btn = ttk.Button(btn_frame, text="1. 数据预处理", command=self.run_data_preparation, width=25)
         self.prepare_btn.grid(row=0, column=0, pady=5, sticky=tk.W)
-        self.train_btn = ttk.Button(btn_frame, text="2. 模型训练", command=self.run_training, width=25)
+        self.train_btn = ttk.Button(btn_frame, text="2. 训练模型", command=self.run_training, width=25)
         self.train_btn.grid(row=1, column=0, pady=5, sticky=tk.W)
         self.gui_btn = ttk.Button(btn_frame, text="3. 桌面界面", command=self.run_desktop_ui, width=25)
         self.gui_btn.grid(row=2, column=0, pady=5, sticky=tk.W)
@@ -111,6 +115,17 @@ class MicroExpressionApp:
         elif "正在运行" in status:
             self.progress['value'] = 0
 
+    def refresh_training(self):
+        runs = sorted(self.cache_root.glob("run_*/manifest.jsonl"), reverse=True)
+        self.manifest = runs[0] if runs else self.cache_root / "manifest.jsonl"
+        ready = self.manifest.is_file() and self.manifest.stat().st_size > 0
+        self.train_btn.config(state=tk.NORMAL if ready else tk.DISABLED)
+        if ready:
+            self.log(f"可训练清单 {self.manifest}")
+        else:
+            self.log("请将整个 CASME2-RAW 文件夹放入 data，点击「数据预处理」。")
+        return ready
+
     def enable_buttons(self, state=True):
         s = tk.NORMAL if state else tk.DISABLED
         for btn in [self.prepare_btn, self.train_btn, self.gui_btn, self.web_btn, self.info_btn, self.models_btn, self.switch_btn]:
@@ -121,9 +136,24 @@ class MicroExpressionApp:
         try:
             while True:
                 message = self.message_queue.get_nowait()
-                if message is None:
+                if isinstance(message, tuple):
+                    module, code = message
                     self.enable_buttons(True)
-                    self.set_status("就绪")
+                    ready = self.refresh_training()
+                    if code != 0:
+                        self.set_status("任务未完成，请查看日志")
+                        self.progress["value"] = 0
+                        if ready and module == "preprocessing.prepare":
+                            self.log("本次处理未完成，训练按钮仍使用上次成功的清单。", "WARNING")
+                    elif module == "preprocessing.prepare" and ready:
+                        self.set_status("预处理完成，可点击「训练模型」")
+                        self.progress["value"] = 100
+                    else:
+                        self.set_status("就绪")
+                elif message.startswith("预处理进度 "):
+                    done, total = map(int, message.split()[1].split("/"))
+                    self.progress["value"] = 99 * done / total
+                    self.log(message)
                 else:
                     self.log(message)
         except queue.Empty:
@@ -153,6 +183,7 @@ class MicroExpressionApp:
         self.enable_buttons(False)
 
         def run():
+            code = -1
             try:
                 with subprocess.Popen(
                     [sys.executable, "-u", "-m", module, *args],
@@ -169,15 +200,18 @@ class MicroExpressionApp:
                 self.message_queue.put(str(exc))
             finally:
                 self.current_process = None
-                self.message_queue.put(None)
+                self.message_queue.put((module, code))
         self.run_in_thread(run)
 
     def run_data_preparation(self):
-        self.launch_task("preprocessing.prepare", "V3 预处理")
+        output = self.cache_root / datetime.now().strftime("run_%Y%m%d_%H%M%S_%f")
+        self.launch_task("preprocessing.prepare", "V3 预处理", "--launcher", "--out", str(output))
 
     def run_training(self):
+        if not self.refresh_training():
+            return
         self.launch_task("training.train_v3", "V3 LOSO 训练",
-                         "--manifest", "data/cache_v3/manifest.jsonl",
+                         "--manifest", str(self.manifest),
                          "--output", time.strftime("experiments/v3_%Y%m%d_%H%M%S"))
 
     def run_desktop_ui(self):
