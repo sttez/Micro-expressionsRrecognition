@@ -13,7 +13,7 @@ from tqdm import tqdm
 
 from core.config import Config
 from utils.dataset_loader import CASME2Dataset
-from models.microexpression_model import MicroExpressionModel, freeze_backbone, unfreeze_all
+from models.microexpression_model import MicroExpressionModel, unfreeze_all
 from training.metrics import (
     plot_loss_curve, plot_accuracy_curve, plot_f1_curve,
     plot_confusion_matrix, plot_training_overview, plot_metrics_comparison,
@@ -182,7 +182,7 @@ def train(model, train_loader, val_loader, criterion, optimizer, scheduler,
         'train_losses': [], 'train_accs': [], 'train_f1s': [],
         'val_losses': [], 'val_accs': [], 'val_f1s': []
     }
-    best_val_acc = 0.0
+    best_val_acc = -1.0
     patience_counter = 0
 
     logger.info(f"开始训练 | 设备: {device} | Epochs: {num_epochs}")
@@ -245,6 +245,9 @@ def train(model, train_loader, val_loader, criterion, optimizer, scheduler,
                 plot_metrics_comparison(history, model_dir)
 
     logger.info(f"\n训练完成！最佳验证准确率: {best_val_acc:.4f}")
+    best = torch.load(os.path.join(model_dir, 'best_model.pth'), map_location=device, weights_only=True)
+    model.load_state_dict(best['model_state_dict'])
+    _, _, _, val_preds, val_labels = validate(model, val_loader, criterion, device)
     return history, best_val_acc * 100, val_preds, val_labels
 
 
@@ -312,7 +315,8 @@ def main():
     if stage == 1:
         # 阶段1: 冻结 LSTM+Classifier，只训练 CNN/FC
         logger.info("=== 阶段1: 训练 CNN 特征提取器 ===")
-        freeze_backbone(model)
+        for layer in (model.lstm, model.classifier):
+            layer.requires_grad_(False)
         optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=stage1_lr)
         scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3, min_lr=1e-6)
 
@@ -330,7 +334,7 @@ def main():
         logger.info("=== 阶段2: 联合微调 ===")
         stage1_ckpt = config.get('training', 'stage1_checkpoint', '')
         if stage1_ckpt and os.path.exists(stage1_ckpt):
-            checkpoint = torch.load(stage1_ckpt, map_location=device, weights_only=False)
+            checkpoint = torch.load(stage1_ckpt, map_location=device, weights_only=True)
             if 'model_state_dict' in checkpoint:
                 model.load_state_dict(checkpoint['model_state_dict'])
             else:

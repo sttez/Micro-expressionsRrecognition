@@ -2,41 +2,20 @@ import sys
 import os
 import threading
 import subprocess
-import webbrowser
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
 import platform
 import queue
 import time
-import torch
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, current_dir)
 
 
-class ProcessOutputReader(threading.Thread):
-    def __init__(self, process, output_queue):
-        threading.Thread.__init__(self)
-        self.process = process
-        self.output_queue = output_queue
-        self.daemon = True
-
-    def run(self):
-        try:
-            for line in iter(self.process.stdout.readline, ''):
-                if line:
-                    self.output_queue.put(line.strip())
-            for line in iter(self.process.stderr.readline, ''):
-                if line:
-                    self.output_queue.put(f"[STDERR] {line.strip()}")
-        except Exception as e:
-            self.output_queue.put(f"读取输出错误: {e}")
-
-
 class MicroExpressionApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("微表情识别系统")
+        self.root.title("MAF-BiLSTM · 微表情分析")
         self.root.geometry("900x700")
         self.root.minsize(800, 600)
         self.center_window()
@@ -65,7 +44,7 @@ class MicroExpressionApp:
         # 标题
         title_frame = ttk.Frame(main_frame)
         title_frame.grid(row=0, column=0, columnspan=2, pady=(0, 20))
-        ttk.Label(title_frame, text="微表情识别系统", font=("Arial", 24, "bold")).grid(row=0, column=0)
+        ttk.Label(title_frame, text="MAF-BiLSTM · 微表情分析", font=("Arial", 24, "bold")).grid(row=0, column=0)
         ttk.Label(title_frame, text="Micro-Expression Recognition System", font=("Arial", 12)).grid(row=1, column=0)
 
         # 左侧按钮
@@ -134,14 +113,19 @@ class MicroExpressionApp:
 
     def enable_buttons(self, state=True):
         s = tk.NORMAL if state else tk.DISABLED
-        for btn in [self.prepare_btn, self.train_btn, self.gui_btn, self.web_btn, self.info_btn, self.models_btn]:
+        for btn in [self.prepare_btn, self.train_btn, self.gui_btn, self.web_btn, self.info_btn, self.models_btn, self.switch_btn]:
             btn.config(state=s)
         self.stop_btn.config(state=tk.DISABLED if state else tk.NORMAL)
 
     def check_queue(self):
         try:
             while True:
-                self.log(self.message_queue.get_nowait())
+                message = self.message_queue.get_nowait()
+                if message is None:
+                    self.enable_buttons(True)
+                    self.set_status("就绪")
+                else:
+                    self.log(message)
         except queue.Empty:
             pass
         self.root.after(100, self.check_queue)
@@ -152,91 +136,61 @@ class MicroExpressionApp:
 
     def check_environment(self):
         self.log("检查系统环境...")
-        required = ['torch', 'cv2', 'numpy', 'sklearn']
+        required = ['torch', 'cv2', 'numpy', 'sklearn', 'pandas', 'openpyxl', 'dlib', 'PyQt5', 'gradio']
         missing = []
         for pkg in required:
             try:
                 __import__(pkg)
-            except ImportError:
+            except Exception:
                 missing.append(pkg)
         if missing:
             self.log(f"缺少包: {', '.join(missing)}", "WARNING")
         else:
             self.log("环境检查通过")
 
-    def run_subprocess(self, script_name, description):
-        try:
-            self.set_status(f"正在运行: {description}")
-            self.enable_buttons(False)
-            script_path = os.path.join(current_dir, script_name)
-            if not os.path.exists(script_path):
-                self.message_queue.put(f"错误: 找不到 {script_name}")
-                return
-            self.current_process = subprocess.Popen(
-                [sys.executable, "-u", script_path],
-                cwd=current_dir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                bufsize=1,
-                env={**os.environ, 'PYTHONUNBUFFERED': '1'}
-            )
-            reader = ProcessOutputReader(self.current_process, self.message_queue)
-            reader.start()
-            self.current_process.wait()
-            rc = self.current_process.returncode
-            self.message_queue.put(f"{description} 完成" if rc == 0 else f"{description} 失败 (code: {rc})")
-        except Exception as e:
-            self.message_queue.put(f"运行出错: {e}")
-        finally:
-            self.current_process = None
-            self.enable_buttons(True)
-            self.set_status("就绪")
+    def launch_task(self, module, description, *args):
+        self.set_status(f"正在运行: {description}")
+        self.enable_buttons(False)
 
-    def run_data_preparation(self):
-        self.log("开始数据准备...")
-        self.run_in_thread(self.run_subprocess, "data/prepare_dataset.py", "数据准备")
-
-    def run_training(self):
-        self.log("开始模型训练...")
-        self.run_in_thread(self.run_subprocess, "training/trainer.py", "模型训练")
-
-    def run_desktop_ui(self):
-        self.log("启动桌面界面...")
-        script = os.path.join(current_dir, "interfaces", "desktop", "gui_main.py")
-        if not os.path.exists(script):
-            messagebox.showerror("错误", "找不到桌面界面脚本")
-            return
-        try:
-            subprocess.Popen([sys.executable, script], cwd=current_dir)
-            self.log("桌面界面已启动")
-        except Exception as e:
-            self.log(f"启动失败: {e}", "ERROR")
-
-    def run_web_interface(self):
-        self.log("启动 Web 界面...")
-        def run_gradio():
+        def run():
             try:
-                script = os.path.join(current_dir, "interfaces", "webapp", "gradio_app.py")
-                if not os.path.exists(script):
-                    self.message_queue.put(f"错误: 找不到 Gradio 脚本")
-                    return
-                self.message_queue.put("正在启动 Gradio...")
-                self.current_process = subprocess.Popen([sys.executable, script], cwd=current_dir)
-                time.sleep(3)
-                webbrowser.open("http://127.0.0.1:7860")
-                self.message_queue.put("已在浏览器打开: http://127.0.0.1:7860")
-                self.current_process.wait()
-            except Exception as e:
-                self.message_queue.put(f"Web 界面错误: {e}")
+                with subprocess.Popen(
+                    [sys.executable, "-u", "-m", module, *args],
+                    cwd=current_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    encoding="utf-8", errors="replace",
+                    env={**os.environ, "PYTHONIOENCODING": "utf-8"}
+                ) as process:
+                    self.current_process = process
+                    for line in process.stdout:
+                        self.message_queue.put(line.rstrip())
+                    code = process.wait()
+                    self.message_queue.put(f"{description} 退出码 {code}")
+            except OSError as exc:
+                self.message_queue.put(str(exc))
             finally:
                 self.current_process = None
-        self.run_in_thread(run_gradio)
+                self.message_queue.put(None)
+        self.run_in_thread(run)
+
+    def run_data_preparation(self):
+        self.launch_task("preprocessing.prepare", "V3 预处理")
+
+    def run_training(self):
+        self.launch_task("training.train_v3", "V3 LOSO 训练",
+                         "--manifest", "data/cache_v3/manifest.jsonl",
+                         "--output", time.strftime("experiments/v3_%Y%m%d_%H%M%S"))
+
+    def run_desktop_ui(self):
+        self.launch_task("interfaces.desktop.gui_main", "桌面分析")
+
+    def run_web_interface(self):
+        self.launch_task("interfaces.webapp.gradio_app", "网页分析", "--open")
 
     def show_system_info(self):
         self.log(f"系统: {platform.system()} {platform.version()}")
         self.log(f"Python: {platform.python_version()}")
         try:
+            import torch
             self.log(f"PyTorch: {torch.__version__}")
             self.log(f"CUDA: {'可用' if torch.cuda.is_available() else '不可用'}")
             if torch.cuda.is_available():
@@ -288,7 +242,16 @@ class MicroExpressionApp:
                 return
             idx = sel[0]
             name, path, acc = models[idx]
-            cfg.set_selected_model(path)
+            from core.inference import InferenceEngine
+            candidate = InferenceEngine(cfg, model_path=path)
+            if not candidate.ready:
+                messagebox.showerror("模型无效", candidate.status_message)
+                return
+            try:
+                selected = os.path.relpath(path, current_dir)
+            except ValueError:
+                selected = path
+            cfg.set_selected_model(selected)
             self.log(f"已切换到模型: {name} (准确率: {acc})")
             self.log("下次启动界面时将使用该模型")
             dialog.destroy()

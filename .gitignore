@@ -66,4 +66,9 @@ webapp/temp_log.txt
 # ====== 保留目录结构的占位 ======
 # data/CASME2-RAW/ 目录下放置 CASME2 原始数据
 # models/weights/ 目录下保存训练好的模型权重
-# 首次 clone 后需自行准备数据并运行 python data/prepare_dataset.py
+# 首次 clone 后需自行准备数据并运行 python -m preprocessing.prepare
+
+# Local experiment artifacts
+data/cache*/
+experiments/
+.gradio/

@@ -1,5 +1,6 @@
 import configparser
 import os
+from pathlib import Path
 
 class Config:
     """单例配置管理器，项目内唯一配置入口"""
@@ -16,8 +17,9 @@ class Config:
         if self._initialized:
             return
         self._config = configparser.ConfigParser()
-        self._config.read(config_path)
         self._project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self._config_path = os.path.join(self._project_root, config_path)
+        self._config.read(self._config_path, encoding='utf-8-sig')
         self._initialized = True
 
     @property
@@ -81,48 +83,41 @@ class Config:
         """查找模型路径：优先使用用户选定的模型，否则返回最新的"""
         # 检查用户手动选定的模型
         selected = self.get('model', 'selected_path', '')
-        if selected and os.path.exists(selected):
-            return selected
-        # 自动查找最新的已训练模型权重
-        weights_dir = self.get_weights_dir()
-        if not os.path.exists(weights_dir):
-            return None
-        best_path = None
-        best_time = 0
-        for item in os.listdir(weights_dir):
-            model_file = os.path.join(weights_dir, item, 'best_model.pth')
-            if os.path.exists(model_file):
-                mtime = os.path.getmtime(model_file)
-                if mtime > best_time:
-                    best_time = mtime
-                    best_path = model_file
-        return best_path
+        if selected:
+            return self.path('model', 'selected_path')
+        models = self.list_models()
+        return models[0][1] if models else None
 
     def set_selected_model(self, model_path):
         """保存用户选定的模型路径到配置文件"""
-        self._config.set('model', 'selected_path', model_path or '')
-        with open(os.path.join(self._project_root, 'config.ini'), 'w') as f:
+        if not self._config.has_section('model'):
+            self._config.add_section('model')
+        self._config.set('model', 'selected_path', str(model_path or ''))
+        with open(self._config_path, 'w', encoding='utf-8') as f:
             self._config.write(f)
 
     def list_models(self):
         """列出所有可用的模型，返回 [(名称, 路径, 准确率), ...]"""
-        weights_dir = self.get_weights_dir()
-        if not os.path.exists(weights_dir):
-            return []
+        roots = [
+            self.get('paths', 'weights_dir', 'models/weights'),
+            self.get('paths', 'experiments_dir', 'experiments'),
+        ]
+        paths = set()
+        for root in roots:
+            directory = Path(self._project_root, root)
+            paths.update(path for path in directory.rglob('best_model.pth') if path.is_file())
         models = []
-        for item in os.listdir(weights_dir):
-            model_file = os.path.join(weights_dir, item, 'best_model.pth')
-            if os.path.exists(model_file):
-                # 从文件夹名提取准确率（格式: MicroExpModel_<时间戳>_<准确率>）
-                acc = 'N/A'
-                parts = item.split('_')
-                if len(parts) >= 3:
-                    try:
-                        acc_val = float(parts[-1])
-                        acc = f"{acc_val:.2f}%"
-                    except ValueError:
-                        pass
-                models.append((item, model_file, acc))
+        for path in sorted(paths):
+            item = path.parent.name
+            if item.startswith('fold_'):
+                item = f'{path.parent.parent.name}/{item}'
+            acc = 'N/A'
+            if item.startswith('MicroExpModel_') and item.count('_') >= 2:
+                try:
+                    acc = f"{float(item.split('_')[-1]):.2f}%"
+                except ValueError:
+                    pass
+            models.append((item, str(path), acc))
         # 按修改时间倒序
         models.sort(key=lambda x: os.path.getmtime(x[1]), reverse=True)
         return models

@@ -1,159 +1,204 @@
-import gradio as gr
-from PIL import Image
-import torch
+"""Local Gradio interface. Each camera session owns its model and temporal state."""
+import argparse
+import csv
 import os
-import numpy as np
-import cv2
-import sys
-import time
+import shutil
+import subprocess
 import tempfile
+from collections import Counter
+from pathlib import Path
+from time import monotonic
 
-# 添加项目根目录到路径
-current_dir = os.path.dirname(os.path.abspath(__file__))
-project_root = os.path.dirname(os.path.dirname(current_dir))
-sys.path.insert(0, project_root)
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
+import cv2
+import gradio as gr
 
 from core.config import Config
-from core.inference import InferenceEngine, LABELS, CHINESE_LABELS
-
-config = Config()
-engine = InferenceEngine(config)
-device = engine.device
+from core.inference import InferenceEngine
+from interfaces.insights import CN, render
+from preprocessing.prepare import select_frames
 
 
-def predict_image(img: Image.Image):
-    if img is None:
-        return "请上传图像", None, None
-
-    original_img = img.convert("RGB")
-    img_array = np.array(original_img)
-    bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
-
-    label, probs, face_rect = engine.predict_image(bgr)
-    if label is None:
-        return "未检测到人脸", original_img, None
-
-    idx = LABELS.index(label) if label in LABELS else 0
-    confidence = probs[idx] * 100
-    result_text = f"{CHINESE_LABELS[idx]} ({label}) {confidence:.2f}%"
-
-    # 绘制人脸框
-    if face_rect:
-        x, y, w, h = face_rect
-        cv2.rectangle(bgr, (x, y), (x + w, y + h), (0, 255, 0), 2)
-
-    processed_img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-    return result_text, original_img, processed_img
+def blocked(engine):
+    return engine.status_message if not engine.ready or engine.detector.error else None
 
 
-def predict_video(video_file):
-    if video_file is None:
-        return "请上传视频", None
+def analyze(rgb, session=None, static=False):
+    if rgb is None:
+        return '等待输入', {}, None, None, None
+    now = monotonic()
+    if session is None:
+        engine = InferenceEngine()
+    else:
+        engine, previous = session
+        if now - previous > 2:
+            engine.reset()
+    state = None if static else (engine, now)
+    if blocked(engine):
+        return engine.status_message, {}, None, None, state
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    if static:
+        label, probs, box = engine.predict_image(bgr)
+    else:
+        label, probs, box = engine.predict_frame(bgr, timestamp=now)
+    marked = rgb.copy()
+    if box is not None:
+        x, y, w, h = box
+        cv2.rectangle(marked, (x, y), (x+w, y+h), (20, 225, 170), 2)
+    panel, info = render(engine)
+    if not label:
+        text = '正在收集连续帧' if box else '未检测到可对齐的人脸'
+        return text, {}, marked, panel, state
+    scores = {CN.get(k,k):float(p) for k,p in zip(engine.labels, probs)}
+    prefix = '静态辅助结果，缺少真实运动信息' if static else '滑窗分类'
+    return f'{prefix} · {CN.get(label,label)}\n{info}', scores, marked, panel, state
 
+
+def static_result(rgb):
+    return analyze(rgb, static=True)[:4]
+
+
+def transcode(raw):
+    if not shutil.which('ffmpeg'):
+        return raw
+    target = raw.with_name('analysis.mp4')
+    result = subprocess.run(['ffmpeg','-loglevel','error','-nostdin','-i',str(raw),
+                             '-c:v','libx264','-pix_fmt','yuv420p','-movflags','+faststart',str(target)],
+                            check=False)
+    return target if result.returncode == 0 else raw
+
+
+def video_result(path):
+    if not path:
+        return '请上传视频', None, None
+    engine = InferenceEngine()
+    if blocked(engine):
+        return engine.status_message, None, None
+    cap = cv2.VideoCapture(str(path))
+    writer = None
+    votes = Counter()
+    directory = Path(tempfile.mkdtemp(prefix='maf_'))
+    raw, report = directory/'preview.mp4', directory/'windows.csv'
     try:
-        video_path = video_file.name if hasattr(video_file, 'name') else video_file
-        print(f"处理视频: {video_path}")
-
-        results, fps, total_frames = engine.predict_video(video_path)
-        if not results:
-            return "未检测到人脸或视频为空", None
-
-        # 重新写入带标注的视频
-        output_path = os.path.join(tempfile.gettempdir(), f"processed_{int(time.time())}.mp4")
-        cap = cv2.VideoCapture(video_path)
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
-
-        result_dict = {r[0]: (r[1], r[2], r[3]) for r in results}
-        frame_idx = 0
-
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            if frame_idx in result_dict:
-                label, probs, face_rect = result_dict[frame_idx]
-                if face_rect:
-                    x, y, w, h = face_rect
-                    cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
-                    idx = LABELS.index(label) if label in LABELS else 0
-                    text = f"{CHINESE_LABELS[idx]} {probs[idx]*100:.1f}%"
-                    cv2.putText(frame, text, (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-            out.write(frame)
-            frame_idx += 1
-
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not cap.isOpened() or not 0 < fps < 10000:
+            return '视频无法解码或帧率无效', None, None
+        with report.open('w', newline='', encoding='utf-8-sig') as stream:
+            table = csv.writer(stream)
+            table.writerow(['frame','seconds','label','motion_candidate',*engine.labels])
+            index = 0
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if writer is None:
+                    writer = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*'mp4v'),
+                                             fps, frame.shape[1::-1])
+                    if not writer.isOpened():
+                        raise RuntimeError('无法创建 MP4 视频')
+                label, probs, box = engine.predict_frame(frame, timestamp=index/fps)
+                active = engine.motion_detector.active is not None
+                if label:
+                    votes[label] += 1
+                    x, y, w, h = box
+                    cv2.rectangle(frame, (x,y), (x+w,y+h), (160,230,30), 2)
+                    cv2.putText(frame, f'{label} {max(probs):.1%}', (x,max(20,y-8)),
+                                cv2.FONT_HERSHEY_SIMPLEX, .65, (160,230,30), 2)
+                table.writerow([index, index/fps, label or '', int(active), *(probs if label else [''] * len(engine.labels))])
+                writer.write(frame)
+                index += 1
+    finally:
         cap.release()
-        out.release()
-
-        # 统计结果
-        labels_list = [r[1] for r in results]
-        most_common = max(set(labels_list), key=labels_list.count)
-        avg_conf = np.mean([r[2][LABELS.index(r[1])] for r in results]) * 100
-        result_text = (
-            f"识别完成\n"
-            f"主要表情: {most_common}\n"
-            f"平均置信度: {avg_conf:.2f}%\n"
-            f"检测帧数: {len(results)}/{frame_idx}"
-        )
-
-        return result_text, output_path
-
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return f"处理失败: {e}", None
+        if writer is not None:
+            writer.release()
+    if not votes:
+        return '没有收集到可分类的连续人脸窗口', None, str(report)
+    label, count = votes.most_common(1)[0]
+    return (f'滑窗众数为{CN.get(label,label)}，占 {count}/{sum(votes.values())} 个有效窗口。'
+            '运动候选仅供定位参考。', str(transcode(raw)), str(report))
 
 
-with gr.Blocks(title="微表情识别系统") as demo:
-    gr.Markdown("## 微表情识别系统")
-    gr.Markdown("基于 CNN+LSTM 深度学习的微表情识别")
+def clip_result(path, apex):
+    """One prediction per pre-cut event, using the checkpoint sampling policy."""
+    if not path:
+        return '请上传一个已截取的事件片段', {}, None
+    engine = InferenceEngine()
+    if blocked(engine):
+        return engine.status_message, {}, None
+    mode = engine.preprocessing_config.get('sampling', 'uniform')
+    cap = cv2.VideoCapture(str(path))
+    try:
+        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if n < 2 or n > 100000:
+            return '请使用 2 至 100000 帧的可解码短片', {}, None
+        if mode != 'uniform' and (apex is None or not 0 <= apex < n):
+            return '该模型需要提供峰值帧编号（从 0 开始）', {}, None
+        peak = n//2 if mode == 'uniform' else int(apex)
+        ids = select_frames(range(n), 0, peak, n-1, engine.sequence_length, mode)
+        position = 0
+        for index in range(n):
+            ok, frame = cap.read()
+            if not ok:
+                return '视频解码中断', {}, None
+            while position < len(ids) and ids[position] == index:
+                label, probs, box = engine.predict_frame(frame)
+                if box is None:
+                    return f'第 {index} 帧无法对齐，请检查片段', {}, None
+                position += 1
+            if position == len(ids):
+                break
+        if label is None:
+            return '人脸位置不连续，窗口已重置', {}, None
+        panel, message = render(engine)
+        scores = {CN.get(k,k): float(v) for k,v in zip(engine.labels, probs)}
+        return f'{mode} · {CN.get(label,label)} · {message}', scores, panel
+    finally:
+        cap.release()
 
-    with gr.Tab("图像识别"):
-        with gr.Row():
-            img_input = gr.Image(type="pil", label="上传图像")
-            with gr.Column():
-                result_label = gr.Label(label="预测结果")
+
+def build_app():
+    with gr.Blocks(title='MAF-BiLSTM · 视频分析', analytics_enabled=False) as demo:
+        gr.Markdown('# 微表情视频分析\nMAF-BiLSTM · 五类片段分类。模型分数不能用于判断真实心理状态。')
+        with gr.Tab('单事件分类'):
+            gr.Markdown('上传已截取的起始至结束片段。均匀采样无需标注峰值。')
+            clip = gr.Video(label='单个完整事件', sources=['upload'])
+            apex = gr.Number(label='峰值帧（从 0 开始，apex / fixed 模式必填）', precision=0, value=-1)
+            classify = gr.Button('按训练采样方式分类', variant='primary')
+            clip_outputs = [gr.Textbox(label='结果'), gr.Label(label='类别分数'),
+                            gr.Image(label='关键点 / 光流 / 注意力')]
+            classify.click(clip_result, [clip, apex], clip_outputs)
+        with gr.Tab('长视频滑窗'):
+            video = gr.Video(label='输入视频', sources=['upload'])
+            run = gr.Button('生成标注与窗口记录', variant='primary')
+            summary = gr.Textbox(label='分析摘要')
+            result = gr.Video(label='标注视频（无音轨）')
+            report = gr.File(label='下载 CSV')
+            run.click(video_result, video, [summary,result,report])
+        for static in (False, True):
+            with gr.Tab('静态辅助' if static else '摄像头'):
                 with gr.Row():
-                    original_out = gr.Image(label="原图", type="pil")
-                    processed_out = gr.Image(label="检测结果", type="pil")
-        img_button = gr.Button("识别微表情")
-        img_button.click(fn=predict_image, inputs=img_input, outputs=[result_label, original_out, processed_out])
-
-    with gr.Tab("视频识别"):
-        with gr.Row():
-            with gr.Column():
-                video_input = gr.File(label="上传视频", file_types=[".mp4", ".avi"])
-                process_button = gr.Button("开始处理", variant="primary")
-            with gr.Column():
-                video_result = gr.Textbox(label="识别结果", lines=4)
-        processed_video = gr.Video(label="处理后视频", format="mp4", interactive=False)
-
-        def process_video_wrapper(video_file):
-            if video_file is None:
-                return "请先上传视频", None
-            result_text, output_path = predict_video(video_file)
-            if output_path and os.path.exists(output_path):
-                return result_text, output_path
-            return result_text, None
-
-        process_button.click(fn=process_video_wrapper, inputs=video_input, outputs=[video_result, processed_video])
-        video_input.change(lambda x: ("等待处理...", None), inputs=video_input, outputs=[video_result, processed_video])
-
-    with gr.Tab("摄像头识别"):
-        webcam_input = gr.Image(sources=["webcam"], type="pil", label="摄像头")
-        webcam_output = gr.Label(label="预测结果")
-        webcam_button = gr.Button("识别")
-        webcam_button.click(fn=predict_image, inputs=webcam_input, outputs=[webcam_output, gr.Image(visible=False), gr.Image(visible=False)])
-
-    gr.Markdown("""
-    ### 支持类别
-    - Surprise（惊讶） | Repression（压抑） | Happiness（快乐） | Disgust（厌恶） | Others（其他）
-    """)
+                    with gr.Column():
+                        source = gr.Image(sources=['upload'] if static else ['webcam'],
+                                          streaming=not static, type='numpy', label='输入')
+                        button = gr.Button('分析图片' if static else '清空窗口')
+                    with gr.Column():
+                        text = gr.Textbox(label='状态')
+                        scores = gr.Label(label='类别分数')
+                        marked = gr.Image(label='人脸定位')
+                        panel = gr.Image(label='关键点 / 光流 / 空间与时间权重')
+                outputs = [text, scores, marked, panel]
+                if static:
+                    button.click(static_result, source, outputs)
+                else:
+                    session = gr.State(None)
+                    source.stream(analyze, [source, session], outputs+[session])
+                    button.click(lambda: ('已重置', {}, None, None, None), None, outputs+[session])
+    return demo
 
 
-if __name__ == "__main__":
-    port = config.getint('webapp', 'port', 7860)
-    share = config.getboolean('webapp', 'share', False)
-    demo.launch(server_name="127.0.0.1", server_port=port, share=share, debug=True)
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--open', action='store_true')
+    config = Config()
+    build_app().launch(server_name='127.0.0.1', server_port=config.getint('webapp','port',7860),
+                       share=False, inbrowser=parser.parse_args().open)

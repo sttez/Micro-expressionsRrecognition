@@ -1,267 +1,266 @@
+"""PyQt 桌面入口。模型和视频源由一个后台任务独占，界面只消费最新预览。"""
 import sys
-import os
+from collections import deque
+from pathlib import Path
+from time import perf_counter
+
 import cv2
 import numpy as np
-import traceback
-from collections import deque
+from PyQt5 import QtCore, QtWidgets
+from PyQt5.QtGui import QFontDatabase, QImage, QPixmap
 
-from PyQt5 import QtWidgets, QtCore
-from PyQt5.QtWidgets import QFileDialog, QMessageBox
-from PyQt5.QtGui import QImage, QPixmap
-from PyQt5.QtCore import QTimer
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from interfaces.desktop.ui_layout import Ui_MainWindow
 from core.config import Config
 from core.inference import InferenceEngine
-from PIL import Image, ImageDraw, ImageFont
+from interfaces.desktop.ui_layout import Ui_MainWindow
+from interfaces.insights import CN, render
 
-LABELS = ['surprise', 'repression', 'happiness', 'disgust', 'others']
-CHINESE_LABELS = ['惊讶', '压抑', '高兴', '厌恶', '其他']
-SEQUENCE_LENGTH = 32
+
+class DetectionWorker(QtCore.QThread):
+    def __init__(self, engine, mode, source=None):
+        super().__init__()
+        self.engine = engine
+        self.mode = mode
+        self.source = source
+        self.preview = deque(maxlen=1)
+        self.message = ""
+
+    def run(self):
+        try:
+            if self.mode == "load":
+                self.engine = InferenceEngine()
+                self.message = self.engine.status_message
+            elif self.mode == "switch":
+                self.engine.switch_model(self.source)
+                self.message = "模型已切换"
+            else:
+                self.engine.reset()
+                if self.mode == "image":
+                    frame = cv2.imdecode(np.fromfile(self.source, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if frame is None:
+                        raise ValueError("无法读取图片")
+                    self._publish(frame, self.engine.predict_image(frame), 0)
+                    self.message = "静态辅助结果仅供参考"
+                else:
+                    self._stream()
+        except Exception as exc:
+            self.message = f"操作失败 · {exc}"
+
+    def _stream(self):
+        camera = self.mode == "camera"
+        cap = cv2.VideoCapture(self.source)
+        try:
+            if not cap.isOpened():
+                raise ValueError("无法打开摄像头" if camera else "无法打开视频")
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            interval = 1 / fps if not camera and 1 <= fps <= 240 else 0
+            buffers = self.engine.create_frame_buffers()
+            count = 0
+            while not self.isInterruptionRequested():
+                start = perf_counter()
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    if camera or not count:
+                        raise ValueError("无法读取画面")
+                    self.message = "视频已结束"
+                    return
+                if camera:
+                    frame = cv2.flip(frame, 1)
+                timestamp = start if camera or fps <= 0 else count / fps
+                prediction = self.engine.predict_frame(frame, *buffers, timestamp=timestamp)
+                self._publish(frame, prediction, len(buffers[0]))
+                count += 1
+                # 不跳过推理帧，处理速度超过原片帧率时限制播放速度。
+                delay = interval - (perf_counter() - start)
+                if delay > 0:
+                    self.msleep(int(delay * 1000))
+            self.message = "已停止"
+        finally:
+            cap.release()
+
+    def _publish(self, frame, prediction, collected):
+        label, probs, box = prediction
+        if box is not None:
+            x, y, w, h = box
+            cv2.rectangle(frame, (x, y), (x + w, y + h), (160, 220, 32), 2)
+        if label is not None:
+            result = f"{CN.get(label, label)}  {max(probs):.1%}"
+        elif box is None:
+            result = "未检测到人脸"
+        else:
+            result = f"正在收集连续帧  {collected} / {self.engine.sequence_length}"
+        if self.mode == "image":
+            result = "静态辅助 · " + result
+        panel, info = render(self.engine)
+        self.preview.append((cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), result,
+                             probs if label is not None else None, panel, info,
+                             self.engine.stats.copy()))
+
+
+def pixmap(rgb, size):
+    height, width = rgb.shape[:2]
+    image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format_RGB888)
+    return QPixmap.fromImage(image).scaled(size, QtCore.Qt.KeepAspectRatio,
+                                          QtCore.Qt.SmoothTransformation)
 
 
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.config = Config()
+        font_path = self.config.get_font_path()
+        if font_path and not QFontDatabase().families():
+            QFontDatabase.addApplicationFont(font_path)
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self)
-
-        # 设置字体
-        font = self.font()
-        font.setFamily("Microsoft YaHei")
-        self.setFont(font)
-        for widget in self.findChildren(QtWidgets.QWidget):
-            wfont = widget.font()
-            wfont.setFamily("Microsoft YaHei")
-            widget.setFont(wfont)
-
-        # 初始化推理引擎
-        try:
-            self.engine = InferenceEngine(self.config)
-            self.current_model_path = self.config.get_model_path()
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"推理引擎初始化失败: {e}")
-            sys.exit(1)
-
-        # 状态变量
-        self.frame_buffer, self.landmark_buffer, self.gray_buffer = self.engine.create_frame_buffers()
-        self.cap = None
-        self.current_mode = None
-        self.timer = QTimer()
+        self.engine = None
+        self.worker = None
+        self.closing = False
+        self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.update_frame)
-
-        self.emotion_colors = {
-            'surprise': (255, 255, 0),
-            'repression': (128, 0, 128),
-            'happiness': (0, 255, 0),
-            'disgust': (0, 0, 255),
-            'others': (128, 128, 128),
-        }
-
-        self.font_path = self.config.get_font_path()
-
-        # 添加菜单栏
-        menubar = self.menuBar()
-        model_menu = menubar.addMenu('模型')
-        switch_action = model_menu.addAction('切换模型')
-        switch_action.triggered.connect(self.switch_model)
-        list_action = model_menu.addAction('查看可用模型')
-        list_action.triggered.connect(self.show_model_list)
-
-        # 绑定按钮
+        menu = self.menuBar().addMenu("模型")
+        self.switch_action = menu.addAction("切换模型", self.switch_model)
+        menu.addAction("查看可用模型", self.show_model_list)
         self.ui.pushButton_image.clicked.connect(self.run_image_predict)
         self.ui.pushButton_video.clicked.connect(self.run_video_predict)
         self.ui.pushButton_camera.clicked.connect(self.run_camera_predict)
         self.ui.pushButton_stop.clicked.connect(self.stop_detection)
+        self.ui.set_labels([])
+        self._start("load")
 
-        self.update_status_bar()
-
-    def update_status_bar(self, msg="就绪"):
-        model_name = os.path.basename(os.path.dirname(self.current_model_path)) if self.current_model_path else "无模型"
-        self.statusBar().showMessage(f"{msg} | 模型: {model_name} | {len(LABELS)}类")
-
-    def show_model_list(self):
-        """显示可用模型列表"""
-        models = self.config.list_models()
-        if not models:
-            QMessageBox.information(self, "模型列表", "暂无已训练的模型")
+    def _start(self, mode, source=None):
+        if self.worker is not None:
             return
-        text = "可用模型（按时间排序）:\n\n"
-        for i, (name, path, acc) in enumerate(models, 1):
-            marker = " *" if path == self.current_model_path else ""
-            text += f"{i}. {name}\n   准确率: {acc}{marker}\n\n"
-        text += "* = 当前使用"
-        QMessageBox.information(self, "模型列表", text)
-
-    def switch_model(self):
-        """切换模型"""
-        models = self.config.list_models()
-        if not models:
-            QMessageBox.information(self, "提示", "暂无已训练的模型，请先训练")
-            return
-
-        # 弹出选择对话框
-        model_names = [f"{name} ({acc})" for name, path, acc in models]
-        item, ok = QtWidgets.QInputDialog.getItem(self, "切换模型", "选择模型:", model_names, 0, False)
-        if ok and item:
-            idx = model_names.index(item)
-            name, path, acc = models[idx]
-            try:
-                self.engine.switch_model(path)
-                self.current_model_path = path
-                self.update_status_bar(f"已切换到: {name}")
-                QMessageBox.information(self, "成功", f"已切换到模型:\n{name}\n准确率: {acc}")
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"切换失败: {e}")
-
-    def update_prob_bars(self, probs):
-        try:
-            for i in range(len(LABELS)):
-                if i < len(self.ui.progress_bars):
-                    val = int(probs[i] * 100)
-                    self.ui.progress_bars[i].setValue(val)
-                    if i < len(self.ui.percent_labels):
-                        self.ui.percent_labels[i].setText(f"{val}%")
-        except Exception:
-            pass
-
-    def draw_results(self, frame, label, probs, face_rect):
-        """在帧上绘制识别结果（支持中文）"""
-        disp = frame.copy()
-        text = ""
-
-        if label is not None and face_rect is not None:
-            x, y, w, h = face_rect
-            cv2.rectangle(disp, (x, y), (x + w, y + h), (255, 0, 0), 2)
-            text_x, text_y = x, max(y - 10, 30)
-            idx = LABELS.index(label) if label in LABELS else 0
-            cn_label = CHINESE_LABELS[idx]
-            confidence = probs.max() * 100
-            color = self.emotion_colors.get(label, (255, 255, 255))
-            text = f"{cn_label} ({label}) [{confidence:.1f}%]"
+        self.worker = DetectionWorker(self.engine, mode, source)
+        self.worker.finished.connect(self._finished)
+        self.switch_action.setEnabled(False)
+        for button in self.ui.sources:
+            button.setEnabled(False)
+        self.ui.pushButton_stop.setEnabled(mode in ("camera", "video"))
+        self.ui.visual.setText("等待人脸画面")
+        self.ui.details.clear()
+        self.ui.stats.clear()
+        self.ui.result.setText("等待输入")
+        self.update_prob_bars(None)
+        if mode in ("load", "switch"):
+            self.ui.display_frame.setText("正在加载模型…")
         else:
-            text = f"正在收集帧... ({len(self.frame_buffer)}/{SEQUENCE_LENGTH})"
-            text_x, text_y = 10, 30
-            color = (255, 255, 0)
+            self.ui.display_frame.setText("正在打开画面…")
+            self.timer.start(33)
+        source_name = {"load": "正在初始化", "switch": "正在切换模型", "camera": "摄像头"}
+        self.statusBar().showMessage(source_name.get(mode) or Path(source).name)
+        self.worker.start()
 
-        # PIL 绘制中文
-        disp_rgb = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(disp_rgb)
-        draw = ImageDraw.Draw(pil_img)
-        try:
-            font = ImageFont.truetype(self.font_path, 20) if self.font_path else ImageFont.load_default()
-        except IOError:
-            font = ImageFont.load_default()
-        draw.text((text_x, text_y), text, font=font, fill=(color[2], color[1], color[0]))
-
-        disp = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
-        self.update_prob_bars(probs)
-
-        rgb_image = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
-        h, w, ch = rgb_image.shape
-        qt_image = QImage(rgb_image.data, w, h, ch * w, QImage.Format_RGB888)
-        return QPixmap.fromImage(qt_image)
-
-    def process_and_draw(self, frame):
-        label, probs, face_rect = self.engine.predict_frame(
-            frame, self.frame_buffer, self.landmark_buffer, self.gray_buffer
-        )
-        return self.draw_results(frame, label, probs, face_rect)
+    def _finished(self):
+        self.timer.stop()
+        self.update_frame()
+        job = self.worker
+        self.engine = job.engine
+        self.worker = None
+        job.deleteLater()
+        if self.closing:
+            self.close()
+            return
+        self.statusBar().showMessage(job.message)
+        self.statusBar().setToolTip(job.message)
+        self.ui.pushButton_stop.setEnabled(False)
+        self.switch_action.setEnabled(self.engine is not None)
+        ready = self.engine is not None and self.engine.ready
+        if ready:
+            name = Path(self.engine.model_path).parent.name
+            self.ui.model.setText(f"{self.engine.model_version.upper()}  ·  {name}  ·  "
+                                  f"{len(self.engine.labels)} 类  ·  {self.engine.sequence_length} 帧")
+            self.ui.model.setToolTip(str(self.engine.model_path))
+            if self.ui.labels != list(self.engine.labels):
+                self.ui.set_labels(self.engine.labels)
+        else:
+            self.ui.model.setText("模型未就绪")
+            self.ui.set_labels([])
+        detector_error = getattr(getattr(self.engine, "detector", None), "error", None)
+        for button in self.ui.sources:
+            button.setEnabled(ready and not detector_error)
+        if job.mode in ("load", "switch"):
+            if ready and not detector_error:
+                self.ui.display_frame.setText("选择视频、摄像头或静态图片")
+            else:
+                self.ui.display_frame.setText("请检查模型及人脸关键点文件")
+                self.ui.details.setText(self.engine.status_message if self.engine else job.message)
+        elif job.message.startswith("操作失败"):
+            self.ui.display_frame.setText("未能完成检测")
 
     def update_frame(self):
-        if self.current_mode in ('video', 'camera') and self.cap:
-            ret, frame = self.cap.read()
-            if ret and frame is not None:
-                if self.current_mode == 'camera':
-                    frame = cv2.flip(frame, 1)
-                pixmap = self.process_and_draw(frame)
-                self.ui.display_frame.setPixmap(pixmap)
-            else:
-                self.stop_detection()
-                self.update_status_bar("视频结束" if self.current_mode == 'video' else "摄像头错误")
+        if not self.worker or not self.worker.preview:
+            return
+        rgb, result, probs, panel, info, stats = self.worker.preview.popleft()
+        self.ui.display_frame.setPixmap(pixmap(rgb, self.ui.display_frame.size()))
+        self.ui.result.setText(result)
+        self.update_prob_bars(probs)
+        if panel is not None:
+            self.ui.visual.setPixmap(pixmap(panel, self.ui.visual.size()))
+        else:
+            self.ui.visual.setText("等待人脸画面")
+        self.ui.details.setText(info)
+        if self.worker.mode != "image":
+            self.ui.stats.setText(
+                f"处理 {stats['frames']} 帧   ·   预测 {stats['predictions']} 次   ·   "
+                f"耗时 {stats['latency_ms']:.1f} ms   ·   {stats['fps']:.1f} FPS"
+            )
 
-    def clear_buffers(self):
-        self.frame_buffer.clear()
-        self.landmark_buffer.clear()
-        self.gray_buffer.clear()
+    def update_prob_bars(self, probs):
+        for i, bar in enumerate(self.ui.progress_bars):
+            bar.setValue(round(probs[i] * 1000) if probs is not None else 0)
+            self.ui.percent_labels[i].setText(f"{probs[i]:.1%}" if probs is not None else "—")
+
+    def show_model_list(self):
+        paths = [path for _, path, _ in self.config.list_models()]
+        QtWidgets.QMessageBox.information(self, "可用模型", "\n".join(paths) or "暂无已训练的模型")
+
+    def switch_model(self):
+        models = self.config.list_models()
+        options = [f"{i}. {name}  ·  {acc}" for i, (name, _, acc) in enumerate(models, 1)]
+        options.append("浏览本地权重文件…")
+        choice, ok = QtWidgets.QInputDialog.getItem(self, "切换模型", "选择模型", options, 0, False)
+        if not ok:
+            return
+        if choice == options[-1]:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "选择模型", "", "权重 (*.pth *.pt)")
+        else:
+            path = models[options.index(choice)][1]
+        if path:
+            self._start("switch", path)
 
     def run_image_predict(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择图像", "", "Image Files (*.png *.jpg *.bmp)")
-        if not path:
-            return
-        self.stop_detection()
-        self.current_mode = 'image'
-        self.clear_buffers()
-
-        img = cv2.imread(path)
-        if img is None:
-            QMessageBox.critical(self, "错误", "无法读取图像")
-            return
-
-        face, landmarks, face_rect = self.engine.detector.detect(img)
-        if face is None:
-            self.update_status_bar("未检测到人脸")
-            return
-
-        gray = cv2.cvtColor(cv2.resize(img, (128, 128)), cv2.COLOR_BGR2GRAY)
-        for _ in range(SEQUENCE_LENGTH):
-            self.frame_buffer.append(face)
-            self.landmark_buffer.append(landmarks.flatten())
-            self.gray_buffer.append(gray)
-
-        label, probs, _ = self.engine.predict_frame(
-            img, self.frame_buffer, self.landmark_buffer, self.gray_buffer
-        )
-        pixmap = self.draw_results(img, label, probs, face_rect)
-        self.ui.display_frame.setPixmap(pixmap)
-        self.update_status_bar(f"已加载: {os.path.basename(path)}")
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "选择图片", "", "图片 (*.png *.jpg *.jpeg *.bmp)")
+        if path:
+            self._start("image", path)
 
     def run_video_predict(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择视频", "", "Video Files (*.mp4 *.avi)")
-        if not path:
-            return
-        self.stop_detection()
-        self.current_mode = 'video'
-        self.clear_buffers()
-
-        self.cap = cv2.VideoCapture(path)
-        if not self.cap.isOpened():
-            QMessageBox.critical(self, "错误", "无法打开视频")
-            return
-        self.timer.start(30)
-        self.update_status_bar(f"视频: {os.path.basename(path)}")
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "选择视频", "", "视频 (*.mp4 *.avi *.mov *.mkv)")
+        if path:
+            self._start("video", path)
 
     def run_camera_predict(self):
-        self.stop_detection()
-        self.current_mode = 'camera'
-        self.clear_buffers()
-
-        self.cap = cv2.VideoCapture(0)
-        if not self.cap.isOpened():
-            QMessageBox.critical(self, "错误", "无法打开摄像头")
-            return
-        self.timer.start(30)
-        self.update_status_bar("摄像头模式")
+        self._start("camera", 0)
 
     def stop_detection(self):
-        if self.timer.isActive():
-            self.timer.stop()
-        if self.cap and self.cap.isOpened():
-            self.cap.release()
-        self.cap = None
-        self.current_mode = None
-        self.clear_buffers()
-        self.update_status_bar("已停止")
+        if self.worker:
+            self.worker.requestInterruption()
+            self.ui.pushButton_stop.setEnabled(False)
+            self.statusBar().showMessage("正在停止…")
+
+    def closeEvent(self, event):
+        if self.worker:
+            self.closing = True
+            self.stop_detection()
+            event.ignore()
+        else:
+            event.accept()
 
 
 def main():
     app = QtWidgets.QApplication(sys.argv)
-    font = app.font()
-    font.setFamily("Microsoft YaHei")
-    app.setFont(font)
-    app.setStyleSheet('* { font-family: "Microsoft YaHei", "SimHei", "sans-serif"; }')
-
     window = MainWindow()
     window.show()
     sys.exit(app.exec_())
